@@ -4,8 +4,73 @@ namespace chromeheadlessio;
 
 class Exporter
 {
+    /**
+     * Every export works in its own folder with this prefix, so leftovers of a killed process
+     * can be recognized and removed safely
+     */
+    const WORK_DIR_PREFIX = 'chromeheadlessio_';
+
+    const USER_AGENT = 'chromeheadlessio-php-client';
+
+    const CONNECT_TIMEOUT = 10;
+    const ASSET_TIMEOUT = 15;
+    const REQUEST_TIMEOUT = 60;
+
     public $settings;
     public $authentication;
+
+    /**
+     * Assets that could not be downloaded during the last export, as url => reason
+     *
+     * @var array<string, string>
+     */
+    protected $failedAssets = [];
+
+    /**
+     * @return array<string, string> url => reason
+     */
+    function getFailedAssets()
+    {
+        return $this->failedAssets;
+    }
+
+    /**
+     * Download an asset. A failure is remembered instead of thrown: one missing image should not
+     * cost the visitor the whole document.
+     *
+     * @param string $url
+     *
+     * @return string Empty when the download failed
+     */
+    protected function fetchAsset($url)
+    {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS => 5,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
+            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT,
+            CURLOPT_TIMEOUT => (int) self::get($this->settings, 'assetTimeout', self::ASSET_TIMEOUT),
+            CURLOPT_USERAGENT => self::USER_AGENT,
+        ]);
+        $content = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+        if ($content === false) {
+            $this->failedAssets[$url] = curl_error($ch);
+            return '';
+        }
+        if ($status !== 200) {
+            $this->failedAssets[$url] = "HTTP $status";
+            return '';
+        }
+        if ($content === '') {
+            $this->failedAssets[$url] = 'empty response';
+        }
+        return $content;
+    }
 
     static function url_get_contents($url)
     {
@@ -134,6 +199,11 @@ class Exporter
                     $url = str_replace('\\', "", (string) $url);
                     // echo "url1 = $url <br>";
 
+                    // Nothing to download: empty, a fragment such as url(#gradient) or inline data
+                    if ($url === '' || $url[0] === '#' || stripos($url, 'data:') === 0) {
+                        return $match;
+                    }
+
                     if (substr($url, 0, 2) === '//') {
                         $url = $scheme . ":" . $url;
                     } else if (substr($url, 0, 1) === '/') {
@@ -141,58 +211,44 @@ class Exporter
                     } else if (substr($url, 0, 4) !== 'http') {
                         $url = $baseUrl . '/' . $url;
                     }
-                    $filename = (string) basename($url);
-                    // print_r($fileList); echo "<br>";
-                    if (!isset($fileList['saved'][$filename])) {
-                        // echo "url = $url <br>";
-                        // echo "filename = $filename <br>";
-                        // echo "url2 = $url <br><br>";
-                        // $fileContent = file_get_contents($url);
-                        $fileContent = $this->url_get_contents($url);
-                        if ($fileContent) {
+                    // The replaced content is searched again, so a url can already be a local file name
+                    $localName = $matches[$urlOrder];
+                    if (!isset($fileList['saved'][$localName])) {
+                        if (!isset($fileList['hashed'][$url])) {
+                            // Hash the complete url: two folders can hold a file with the same name
+                            $localName = md5($url);
+                            if ($matches[1] === 'link' || substr($url, -4) === '.css') {
+                                $localName .= '.css';
+                            }
+                            if ($matches[1] === 'script' || substr($url, -3) === '.js') {
+                                $localName .= '.js';
+                            }
+                            // Registered before the download, so a failed asset is tried only once
+                            $fileList['hashed'][$url] = $localName;
+                            $fileList['saved'][$localName] = true;
 
-                            $endStr = ".css";
-                            if ($matches[1] === 'link' ||
-                                substr($url, -strlen($endStr)) === $endStr) {
-                                $urlRP = [
-                                    "regex" => '~url\(["\']*([^"\'\)]+)["\']*\)~',
-                                    "replace" => "url('{group1}')",
-                                    "urlGroup" => "{group1}"
-                                ];
-                                $thisfileBaseUrl = dirname($url);
-                                $fileContent = $this->replaceUrls(
-                                    $fileContent,
-                                    $urlRP,
-                                    $fileList,
-                                    $scheme,
-                                    $httpHost,
-                                    $thisfileBaseUrl,
-                                    $tempPath
-                                );
+                            $fileContent = $this->fetchAsset($url);
+                            if ($fileContent !== '') {
+                                if (substr($localName, -4) === '.css') {
+                                    $urlRP = [
+                                        "regex" => '~url\(["\']*([^"\'\)]+)["\']*\)~',
+                                        "replace" => "url('{group1}')",
+                                        "urlGroup" => "{group1}"
+                                    ];
+                                    $fileContent = $this->replaceUrls(
+                                        $fileContent,
+                                        $urlRP,
+                                        $fileList,
+                                        $scheme,
+                                        $httpHost,
+                                        dirname($url),
+                                        $tempPath
+                                    );
+                                }
+                                file_put_contents($tempPath . "/" . $localName, $fileContent);
                             }
-
-                            // echo "url=$url<br>";
-                            // echo "filename=$filename<br>";
-                            // file_put_contents($tempPath . "/" . $filename, $fileContent);
-                            // if (! file_exists($tempPath . "/" . $filename)) {
-                            // $hashedFilename = $filename;
-                            $hashedFilename = md5($filename);
-                            if ($matches[1] === 'link' || substr($filename, -4) === '.css') {
-                                $hashedFilename .= '.css';
-                            }
-                            if ($matches[1] === 'script' || substr($filename, -3) === '.js') {
-                                $hashedFilename .= '.js';
-                            }
-                            $fileList['hashed'][$filename] = $hashedFilename;
-                            if (! empty($fileContent)) {
-                                file_put_contents($tempPath . "/" . $hashedFilename, $fileContent);
-                            }
-                            // echo "filename = $hashedFilename <br>";
-                            $fileList['saved'][$filename] = true;
-                            $fileList['saved'][$hashedFilename] = true;
-                            // } else 
-                            //     $fileList['saved'][$filename] = true;
                         }
+                        $localName = $fileList['hashed'][$url];
                     }
                     $subMatch = substr($match, 0, $urlOffset);
                     $repSubMatch = $this->replaceUrls(
@@ -215,11 +271,7 @@ class Exporter
                     }
                     $replaceStr = $rp["replace"];
                     for ($j = 1; $j <= $numGroup; $j += 1) {
-                        $hashedFilename = $filename;
-                        if (isset($fileList['hashed'][$filename])) {
-                            $hashedFilename = $fileList['hashed'][$filename];
-                        }
-                        $groupStr = $j === $urlOrder ? $hashedFilename : $matches[$j];
+                        $groupStr = $j === $urlOrder ? $localName : $matches[$j];
                         $replaceStr = str_replace("{group$j}", $groupStr, $replaceStr);
                     }
                     // echo "regex replaceStr = $replaceStr <br>";
@@ -231,16 +283,55 @@ class Exporter
         return $content;
     }
 
-    function saveTempContent($content)
+    /**
+     * Create the folder that holds every temporary file of one export
+     *
+     * @return string
+     */
+    protected function createWorkDir()
+    {
+        $workDir = $this->getTempFolder() . "/" . self::WORK_DIR_PREFIX . bin2hex(random_bytes(16));
+
+        // "finally" is skipped by exit() and by fatal errors such as a memory or time limit
+        register_shutdown_function(function () use ($workDir) {
+            $this->removeWorkDir($workDir);
+        });
+
+        if (!mkdir($workDir, 0700)) {
+            throw new \Exception("Could not create temporary folder $workDir");
+        }
+        return $workDir;
+    }
+
+    /**
+     * Remove the temporary files of one export. Only touches a folder made by createWorkDir().
+     *
+     * @param string $workDir
+     *
+     * @return void
+     */
+    protected function removeWorkDir($workDir)
+    {
+        if (strpos(basename($workDir), self::WORK_DIR_PREFIX) !== 0 || is_link($workDir) || !is_dir($workDir)) {
+            return;
+        }
+        $files = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($workDir, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($files as $file) {
+            $file->isDir() && !$file->isLink() ? rmdir($file->getPathname()) : unlink($file->getPathname());
+        }
+        rmdir($workDir);
+    }
+
+    function saveTempContent($content, $workDir)
     {
         $settings = $this->settings;
-        $tmpFolder = $this->getTempFolder();
-        // echo "tmpFolder=$tmpFolder"; exit;
-        $tempDirName = uniqid();
-        $tempZipName = $tempDirName . ".zip";
-        $tempZipPath = $tmpFolder . "/" . $tempZipName;
-        $tempPath = $tmpFolder . "/" . $tempDirName;
-        mkdir($tempPath);
+        $tempZipName = basename($workDir) . ".zip";
+        $tempZipPath = $workDir . "/" . $tempZipName;
+        $tempPath = $workDir . "/content";
+        mkdir($tempPath, 0700);
 
         $scheme = $this->getLocalProtocol();
         $httpHost = self::get($settings, 'httpHost', $this->getLocalHttpHost());
@@ -371,6 +462,35 @@ class Exporter
     function cloudRequest($format = 'pdf', $options = [])
     {
         ob_start();
+        $this->failedAssets = [];
+        try {
+            $workDir = $this->createWorkDir();
+            try {
+                return $this->sendRequest($format, $options, $workDir);
+            } finally {
+                // curl_exec() has returned by now, so the zip is completely sent or has failed
+                $this->removeWorkDir($workDir);
+                $this->logFailedAssets();
+            }
+        } finally {
+            ob_end_clean();
+        }
+    }
+
+    protected function logFailedAssets()
+    {
+        if (!$this->failedAssets) {
+            return;
+        }
+        $lines = [];
+        foreach ($this->failedAssets as $url => $reason) {
+            $lines[] = "$url ($reason)";
+        }
+        error_log("chromeheadlessio: " . count($lines) . " asset(s) missing in export: " . implode(", ", $lines));
+    }
+
+    protected function sendRequest($format, $options, $workDir)
+    {
         $secretToken = self::get($this->authentication, 'secretToken', '');
         $headers = array(
             "Content-Type:multipart/form-data",
@@ -384,11 +504,7 @@ class Exporter
             $html = file_get_contents($url);
         }
 
-        list($exportHtmlPath, $tempZipPath, $tempZipName) = $this->saveTempContent($html);
-        $tempFolder = dirname($tempZipPath);
-        // echo "tempZipPath=$tempZipPath<br>";
-        // echo "tempFolder=$tempFolder<br>";
-        // exit;
+        list($exportHtmlPath, $tempZipPath, $tempZipName) = $this->saveTempContent($html, $workDir);
 
         $margin = isset($options['margin']) ? $options['margin'] : null;
         if (is_string($margin)) {
@@ -424,8 +540,10 @@ class Exporter
             CURLOPT_POSTFIELDS => $postfields,
             CURLOPT_INFILESIZE => filesize($file_name_with_full_path),
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_SSL_VERIFYHOST => 0,
-            CURLOPT_SSL_VERIFYPEER => 0,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT,
+            CURLOPT_TIMEOUT => (int) self::get($settings, 'requestTimeout', self::REQUEST_TIMEOUT),
             // CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4
         ); // cURL options
         curl_setopt_array($ch, $curlOptions);
@@ -444,19 +562,6 @@ class Exporter
             throw new \Exception("Request failed: " . $header . $body, $cInfo['http_code']);
         }
         curl_close($ch);
-        ob_end_clean();
-        $useLocalTempFolder = self::get($settings, 'useLocalTempFolder', false);
-        $autoDeleteLocalTempFile = self::get($settings, 'autoDeleteLocalTempFile', false);
-        if ($useLocalTempFolder && $autoDeleteLocalTempFile) {
-            $tempFolder = dirname($tempZipPath);
-            $dir = $tempFolder;
-            $di = new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS);
-            $ri = new \RecursiveIteratorIterator($di, \RecursiveIteratorIterator::CHILD_FIRST);
-            foreach ($ri as $file) {
-                $file->isDir() ?
-                    rmdir($file->getPathname()) : unlink($file->getPathname());
-            }
-        }
         // file_put_contents('export.jpeg', $response);
         return $response;
     }

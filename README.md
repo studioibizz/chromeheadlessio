@@ -72,6 +72,8 @@ The `export()` method belongs the service class. It receives an array as paramet
 |`url`|string||If `html` is not set and `url` is set instead then the url will used by php client|
 |`timeout`|number|30|Maximum navigation time in milliseconds, defaults to 30 seconds, pass 0 to disable timeout.|
 |`waitUntil`|string|"load"|When to consider navigation succeeded. Other options are `"domcontentloaded"` page finished when all DOM is loaded; `"networkidle0"` page finished when there are no more than 0 network connections for at least 500 ms; `"networkidle2"` page finished when  there are no more than 2 network connections for at least 500 ms.|
+|`requestTimeout`|number|60|Maximum time in seconds for the request to the export service.|
+|`assetTimeout`|number|15|Maximum time in seconds to download one image, font, stylesheet or script.|
 
 ## Export to PDF
 

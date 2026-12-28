@@ -58,6 +58,16 @@ class Service
         }
     }
 
+    /**
+     * Assets missing in the last export, for a caller that does not want to keep an incomplete file
+     *
+     * @return array<string, string> url => reason
+     */
+    public function getFailedAssets()
+    {
+        return $this->Exporter->getFailedAssets();
+    }
+
     public function toString()
     {
         return $this->exportContent;
